@@ -2,13 +2,17 @@ package pool_drain
 
 import (
 	"fmt"
+	"os/exec"
+	"regexp"
 	"strings"
+	"time"
 
 	"github.com/openebs/openebs-e2e/common"
 	"github.com/openebs/openebs-e2e/common/controlplane"
 	v1 "github.com/openebs/openebs-e2e/common/controlplane/v1"
 	"github.com/openebs/openebs-e2e/common/custom_resources"
 	e2eagent "github.com/openebs/openebs-e2e/common/e2e_agent"
+	"github.com/openebs/openebs-e2e/common/e2e_config"
 	"github.com/openebs/openebs-e2e/common/k8stest"
 	"github.com/openebs/openebs-e2e/common/platform"
 	logf "sigs.k8s.io/controller-runtime/pkg/log"
@@ -557,4 +561,18 @@ func DeleteDelayedDiskPool(pool DelayedDiskPool) error {
 		lastErr = err
 	}
 	return lastErr
+}
+
+var ansiEscape = regexp.MustCompile("\x1b\\[[0-9;]*m")
+
+// GetCoreAgentLogLines returns the core agent log lines since the given time, with ANSI colour codes stripped.
+func GetCoreAgentLogLines(since time.Time) ([]string, error) {
+	config := e2e_config.GetConfig().Product
+	cmd := exec.Command("kubectl", "-n", common.NSMayastor(), "logs", "deploy/"+config.ControlPlaneCoreAgent,
+		"-c", config.AgentCoreContainerName, "--tail=-1", "--since-time="+since.UTC().Format(time.RFC3339))
+	out, err := cmd.CombinedOutput()
+	if err != nil {
+		return nil, fmt.Errorf("failed to get core agent logs: %v, output: %s", err, out)
+	}
+	return strings.Split(ansiEscape.ReplaceAllString(string(out), ""), "\n"), nil
 }
