@@ -2,12 +2,17 @@ package pool_drain
 
 import (
 	"fmt"
+	"os/exec"
+	"regexp"
 	"strings"
+	"time"
 
 	"github.com/openebs/openebs-e2e/common"
 	"github.com/openebs/openebs-e2e/common/controlplane"
 	v1 "github.com/openebs/openebs-e2e/common/controlplane/v1"
 	"github.com/openebs/openebs-e2e/common/custom_resources"
+	e2eagent "github.com/openebs/openebs-e2e/common/e2e_agent"
+	"github.com/openebs/openebs-e2e/common/e2e_config"
 	"github.com/openebs/openebs-e2e/common/k8stest"
 	"github.com/openebs/openebs-e2e/common/platform"
 	logf "sigs.k8s.io/controller-runtime/pkg/log"
@@ -501,4 +506,73 @@ func DeleteAttachedDiskPools(pools []AttachedDiskPool) error {
 		}
 	}
 	return lastErr
+}
+
+// DelayedDiskPool is a pool created on a newly attached cloud volume that sits behind a dm-delay device.
+type DelayedDiskPool struct {
+	AttachedDiskPool
+	NodeIp string
+	Device string
+}
+
+// CreateDelayedDiskPool attaches a new volume to the node, puts a dm-delay device of delayMs on it and creates a pool on that device.
+func CreateDelayedDiskPool(node string, sizeGB int, delayMs int) (DelayedDiskPool, error) {
+	volName := fmt.Sprintf("pool-drain-extra-delay-%s", node)
+	// record before creating so a failed create still gets its volume removed
+	pool := DelayedDiskPool{AttachedDiskPool: AttachedDiskPool{Name: fmt.Sprintf("delay-pool-on-%s", node), Node: node, VolName: volName}}
+	devicePath, err := platform.Create().CreateVolume(volName, sizeGB, node)
+	if err != nil {
+		return pool, err
+	}
+	nodeIp, err := k8stest.GetNodeIPAddress(node)
+	if err != nil {
+		return pool, err
+	}
+	pool.NodeIp = *nodeIp
+	pool.Device = devicePath
+	sectors, err := e2eagent.GetDeviceSizeInSectors(pool.NodeIp, devicePath)
+	if err != nil {
+		return pool, fmt.Errorf("failed to get size of %s: %v", devicePath, err)
+	}
+	table := fmt.Sprintf("0 %d delay %s 0 %d", sectors, devicePath, delayMs)
+	delayDevice, err := e2eagent.CreateFaultyDevice(pool.NodeIp, devicePath, table)
+	if err != nil {
+		return pool, fmt.Errorf("failed to create dm-delay device on %s: %v", devicePath, err)
+	}
+	if _, err = custom_resources.CreateMsPool(pool.Name, node, []string{strings.TrimSpace(delayDevice)}); err != nil {
+		return pool, fmt.Errorf("failed to create pool %s on %s: %v", pool.Name, delayDevice, err)
+	}
+	return pool, nil
+}
+
+// DeleteDelayedDiskPool deletes the pool, its dm-delay device and the attached volume, ignoring ones that were never created.
+func DeleteDelayedDiskPool(pool DelayedDiskPool) error {
+	var lastErr error
+	if err := custom_resources.DeleteMsPool(pool.Name); err != nil && !strings.Contains(strings.ToLower(err.Error()), "not found") {
+		lastErr = err
+	}
+	if pool.NodeIp != "" && pool.Device != "" {
+		if _, err := e2eagent.DeleteFaultyDevice(pool.NodeIp, pool.Device); err != nil {
+			logf.Log.Info("failed to delete dm-delay device", "device", pool.Device, "error", err.Error())
+			lastErr = err
+		}
+	}
+	if err := platform.Create().DeleteVolume(pool.VolName); err != nil && !strings.Contains(strings.ToLower(err.Error()), "not found") {
+		lastErr = err
+	}
+	return lastErr
+}
+
+var ansiEscape = regexp.MustCompile("\x1b\\[[0-9;]*m")
+
+// GetCoreAgentLogLines returns the core agent log lines since the given time, with ANSI colour codes stripped.
+func GetCoreAgentLogLines(since time.Time) ([]string, error) {
+	config := e2e_config.GetConfig().Product
+	cmd := exec.Command("kubectl", "-n", common.NSMayastor(), "logs", "deploy/"+config.ControlPlaneCoreAgent,
+		"-c", config.AgentCoreContainerName, "--tail=-1", "--since-time="+since.UTC().Format(time.RFC3339))
+	out, err := cmd.CombinedOutput()
+	if err != nil {
+		return nil, fmt.Errorf("failed to get core agent logs: %v, output: %s", err, out)
+	}
+	return strings.Split(ansiEscape.ReplaceAllString(string(out), ""), "\n"), nil
 }
