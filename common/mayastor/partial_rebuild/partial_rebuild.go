@@ -26,6 +26,7 @@ var (
 	PartialRebuildCpTimeout      = e2e_config.GetConfig().Product.PartialRebuildCpTimeout
 	FioRunTime                   = 1200 // in seconds
 	PartialRebuildWaitPeriodArg  = "--faulted-child-wait-period"
+	OfflineRebuildEnabledFlag    = "--offline-rebuild-enabled"
 	VolSizeMb                    = 8192 // in  MiB
 	SleepTimeSecs                = 20   // in second
 	ReconcileTimeSecs            = 30   // in seconds
@@ -408,6 +409,17 @@ func SetPartialWaitTimeoutArgGetOrig() ([]string, error) {
 		common.NSMayastor(),
 		PartialRebuildWaitPeriodArg,
 		config.PartialRebuildCpTimeout,
+	)
+}
+
+// EnableOfflineRebuild turns on the core agent offline rebuild reconciler, returns the original args.
+func EnableOfflineRebuild() ([]string, error) {
+	config := e2e_config.GetConfig().Product
+	return k8stest.AddContainerFlag(
+		config.ControlPlaneCoreAgent,
+		config.AgentCoreContainerName,
+		common.NSMayastor(),
+		OfflineRebuildEnabledFlag,
 	)
 }
 
