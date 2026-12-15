@@ -8,6 +8,7 @@ import (
 	"os"
 	"os/exec"
 	"regexp"
+	"slices"
 	"strconv"
 	"strings"
 	"time"
@@ -1705,6 +1706,35 @@ func SetContainerArgs(deploymentName string, containerName string, namespace str
 			namespace,
 			argKey,
 			err)
+	}
+	return old_args, nil
+}
+
+// AddContainerFlag appends a bare boolean flag (no value) to a container's arguments if it is not
+// already present. Returns the original arguments so they can be restored with SetAllContainerArgs.
+func AddContainerFlag(deploymentName string, containerName string, namespace string, flag string) ([]string, error) {
+	var old_args []string
+	depAPI := gTestEnv.KubeInt.AppsV1().Deployments
+	deployment, err := depAPI(namespace).Get(context.TODO(), deploymentName, metaV1.GetOptions{})
+	if err != nil {
+		return old_args, fmt.Errorf("failed to get deployment, name: %s, namespace: %s, error: %v",
+			deploymentName, namespace, err)
+	}
+	containers := deployment.Spec.Template.Spec.Containers
+	for i, container := range containers {
+		if container.Name != containerName {
+			continue
+		}
+		old_args = append([]string(nil), container.Args...)
+		if !slices.Contains(container.Args, flag) {
+			containers[i].Args = append(container.Args, flag)
+		}
+		break
+	}
+	_, err = depAPI(namespace).Update(context.TODO(), deployment, metaV1.UpdateOptions{})
+	if err != nil {
+		return old_args, fmt.Errorf("failed to add container flag %s to deployment, name: %s, container: %s, namespace: %s, error: %v",
+			flag, deploymentName, containerName, namespace, err)
 	}
 	return old_args, nil
 }
