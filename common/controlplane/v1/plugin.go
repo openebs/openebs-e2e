@@ -5,6 +5,7 @@ import (
 	"os/exec"
 	"path/filepath"
 	"strings"
+	"syscall"
 
 	"github.com/openebs/openebs-e2e/common/e2e_config"
 )
@@ -73,10 +74,16 @@ func CheckPluginError(jsonInput []byte, err error) error {
 func GetMayastorPluginCmd(arg ...string) *exec.Cmd {
 	binPath := GetPluginPath()
 	//	if e2e_config.GetConfig().Product.KubectlPluginName != "kubectl-mayastor" {
+	var cmd *exec.Cmd
 	if filepath.Base(binPath) != "kubectl-mayastor" {
-		return exec.Command(binPath, append([]string{"mayastor"}, arg...)...)
+		cmd = exec.Command(binPath, append([]string{"mayastor"}, arg...)...)
+	} else {
+		cmd = exec.Command(binPath, arg...)
 	}
-	return exec.Command(binPath, arg...)
+	// Detach from the controlling terminal so a confirmation prompt fails
+	// fast (as in CI) instead of blocking on /dev/tty when run from screen/tmux.
+	cmd.SysProcAttr = &syscall.SysProcAttr{Setsid: true}
+	return cmd
 }
 
 // GetPluginCmd return an exec cmd object
