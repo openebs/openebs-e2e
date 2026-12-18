@@ -700,6 +700,100 @@ func ListReservation(serverAddr string, devicePath string) (string, error) {
 	return sendRequestGetResponse("POST", url, data, false)
 }
 
+// Smartctl returns the raw `smartctl -a -j <devicePath>` JSON output, the
+// ground truth the SMART feature's plugin/metrics output is compared against.
+func Smartctl(serverAddr string, devicePath string) (string, error) {
+	data := Device{
+		DevicePath: devicePath,
+	}
+	logf.Log.Info("Executing smartctl", "addr", serverAddr, "data", data)
+	url := "http://" + getAgentAddress(serverAddr) + "/smartctl"
+	return sendRequestGetResponse("POST", url, data, false)
+}
+
+// NvmeSmartLog returns the raw `nvme smart-log <devicePath> -o json` output.
+func NvmeSmartLog(serverAddr string, devicePath string) (string, error) {
+	data := Device{
+		DevicePath: devicePath,
+	}
+	logf.Log.Info("Executing nvmesmartlog", "addr", serverAddr, "data", data)
+	url := "http://" + getAgentAddress(serverAddr) + "/nvmesmartlog"
+	return sendRequestGetResponse("POST", url, data, false)
+}
+
+// NvmeErrorLog returns the raw `nvme error-log <devicePath> -o json` output.
+func NvmeErrorLog(serverAddr string, devicePath string) (string, error) {
+	data := Device{
+		DevicePath: devicePath,
+	}
+	logf.Log.Info("Executing nvmeerrorlog", "addr", serverAddr, "data", data)
+	url := "http://" + getAgentAddress(serverAddr) + "/nvmeerrorlog"
+	return sendRequestGetResponse("POST", url, data, false)
+}
+
+// Lsblk returns the raw `lsblk --json` output of the node, the basis for
+// classifying its disks by transport (nvme/sata/sas) when a BDD step needs
+// "a real kernel-attached <transport> disk".
+func Lsblk(serverAddr string) (string, error) {
+	logf.Log.Info("Executing lsblk", "addr", serverAddr)
+	url := "http://" + getAgentAddress(serverAddr) + "/lsblk"
+	return sendRequestGetResponse("POST", url, nil, false)
+}
+
+// ScsiDebugDiskRequest is the request body for CreateScsiDebugDisk.
+type ScsiDebugDiskRequest struct {
+	SizeMB int `json:"sizeMB"`
+}
+
+// CreateScsiDebugDisk loads scsi_debug on the node to create a virtual
+// SCSI/SAS disk and returns its "/dev/sdX" path. Only one scsi_debug-backed
+// disk is supported per node at a time.
+func CreateScsiDebugDisk(serverAddr string, sizeMB int) (string, error) {
+	data := ScsiDebugDiskRequest{SizeMB: sizeMB}
+	logf.Log.Info("Creating scsi_debug disk", "addr", serverAddr, "data", data)
+	url := "http://" + getAgentAddress(serverAddr) + "/scsidebugcreate"
+	return sendRequestGetResponse("POST", url, data, false)
+}
+
+// DeleteScsiDebugDisk unloads scsi_debug on the node, removing the virtual
+// disk created by CreateScsiDebugDisk.
+func DeleteScsiDebugDisk(serverAddr string) (string, error) {
+	logf.Log.Info("Deleting scsi_debug disk", "addr", serverAddr)
+	url := "http://" + getAgentAddress(serverAddr) + "/scsidebugdelete"
+	return sendRequestGetResponse("POST", url, nil, false)
+}
+
+// NvmeLoopDiskRequest is the request body for CreateNvmeLoopDisk and
+// DeleteNvmeLoopDisk. SubsysName doubles as the NVMe subsystem NQN and the
+// configfs port directory name, so it must be unique per concurrently-active
+// virtual disk on the node; Model/Serial are optional identity overrides
+// (only used by CreateNvmeLoopDisk).
+type NvmeLoopDiskRequest struct {
+	SubsysName string `json:"subsysName"`
+	SizeMB     int    `json:"sizeMB"`
+	Model      string `json:"model,omitempty"`
+	Serial     string `json:"serial,omitempty"`
+}
+
+// CreateNvmeLoopDisk sets up an NVMe-oF loopback target (nvmet+nvme-loop) on
+// the node, backed by a sparse file, and returns the resulting real
+// "/dev/nvmeXnY" path. req.SubsysName must be unique per concurrently-active
+// virtual disk on the node.
+func CreateNvmeLoopDisk(serverAddr string, req NvmeLoopDiskRequest) (string, error) {
+	logf.Log.Info("Creating nvme-loop disk", "addr", serverAddr, "data", req)
+	url := "http://" + getAgentAddress(serverAddr) + "/nvmeloopcreate"
+	return sendRequestGetResponse("POST", url, req, false)
+}
+
+// DeleteNvmeLoopDisk tears down the NVMe-oF loopback target created by
+// CreateNvmeLoopDisk with the same subsysName.
+func DeleteNvmeLoopDisk(serverAddr string, subsysName string) (string, error) {
+	data := NvmeLoopDiskRequest{SubsysName: subsysName}
+	logf.Log.Info("Deleting nvme-loop disk", "addr", serverAddr, "data", data)
+	url := "http://" + getAgentAddress(serverAddr) + "/nvmeloopdelete"
+	return sendRequestGetResponse("POST", url, data, false)
+}
+
 // NvmeConnectWithHostId to connect to the target
 func NvmeConnectWithHostId(serverAddr string, targetIp string, nqn string, hostNqn string, hostId string) (string, error) {
 	data := Nvme{
