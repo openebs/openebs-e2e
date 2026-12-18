@@ -1,6 +1,7 @@
 package v1
 
 import (
+	"bytes"
 	"fmt"
 	"os/exec"
 	"path/filepath"
@@ -84,6 +85,26 @@ func GetMayastorPluginCmd(arg ...string) *exec.Cmd {
 	// fast (as in CI) instead of blocking on /dev/tty when run from screen/tmux.
 	cmd.SysProcAttr = &syscall.SysProcAttr{Setsid: true}
 	return cmd
+}
+
+// RunMayastorPluginCmd runs the plugin with the given args and returns stdout
+// and stderr separately along with the process exit code. Unlike
+// GetMayastorPluginCmd+CombinedOutput (which assumes a REST JSON error body),
+// this is for BDD steps that assert on plugin-level usage/argument errors,
+// e.g. "the command should fail with a usage error", where there is no JSON
+// to unmarshal and stdout/stderr need to be inspected independently.
+func RunMayastorPluginCmd(arg ...string) (stdout string, stderr string, exitCode int, err error) {
+	cmd := GetMayastorPluginCmd(arg...)
+	var outBuf, errBuf bytes.Buffer
+	cmd.Stdout = &outBuf
+	cmd.Stderr = &errBuf
+
+	err = cmd.Run()
+	exitCode = -1
+	if cmd.ProcessState != nil {
+		exitCode = cmd.ProcessState.ExitCode()
+	}
+	return outBuf.String(), errBuf.String(), exitCode, err
 }
 
 // GetPluginCmd return an exec cmd object
