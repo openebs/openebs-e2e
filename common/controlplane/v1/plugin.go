@@ -1,6 +1,7 @@
 package v1
 
 import (
+	"bytes"
 	"fmt"
 	"os/exec"
 	"path/filepath"
@@ -66,6 +67,10 @@ func CheckPluginError(jsonInput []byte, err error) error {
 	if strings.Contains(string(jsonInput), ErrOutput) {
 		return fmt.Errorf("%s", string(jsonInput))
 	}
+	// preserve plain CLI-level failure text too, not just JSON ErrOutput
+	if err != nil && len(jsonInput) > 0 {
+		return fmt.Errorf("%s: %w", string(jsonInput), err)
+	}
 	return err
 }
 
@@ -84,6 +89,23 @@ func GetMayastorPluginCmd(arg ...string) *exec.Cmd {
 	// fast (as in CI) instead of blocking on /dev/tty when run from screen/tmux.
 	cmd.SysProcAttr = &syscall.SysProcAttr{Setsid: true}
 	return cmd
+}
+
+// RunMayastorPluginCmd runs the plugin and returns stdout/stderr separately
+// plus the exit code, for callers inspecting plugin-level usage errors
+// rather than a REST JSON error body.
+func RunMayastorPluginCmd(arg ...string) (stdout string, stderr string, exitCode int, err error) {
+	cmd := GetMayastorPluginCmd(arg...)
+	var outBuf, errBuf bytes.Buffer
+	cmd.Stdout = &outBuf
+	cmd.Stderr = &errBuf
+
+	err = cmd.Run()
+	exitCode = -1
+	if cmd.ProcessState != nil {
+		exitCode = cmd.ProcessState.ExitCode()
+	}
+	return outBuf.String(), errBuf.String(), exitCode, err
 }
 
 // GetPluginCmd return an exec cmd object
