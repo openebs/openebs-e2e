@@ -545,6 +545,25 @@ func CreateDelayedDiskPool(node string, sizeGB int, delayMs int) (DelayedDiskPoo
 	return pool, nil
 }
 
+// WaitForPoolDeleted waits until the control plane no longer reports the pool.
+// It returns an error instead of failing the test, so that it can be used in the middle of a cleanup.
+func WaitForPoolDeleted(poolName string, timeoutSecs int) error {
+	var lastErr error
+	for start := time.Now(); ; time.Sleep(5 * time.Second) {
+		msp, err := controlplane.GetMsPool(poolName)
+		if err != nil && strings.Contains(strings.ToLower(err.Error()), "not found") {
+			return nil
+		}
+		if err == nil && msp == nil {
+			return nil
+		}
+		lastErr = err
+		if time.Since(start) >= time.Duration(timeoutSecs)*time.Second {
+			return fmt.Errorf("pool %s was not deleted within %d seconds, last error: %v", poolName, timeoutSecs, lastErr)
+		}
+	}
+}
+
 // DeleteDelayedDiskPool deletes the pool, its dm-delay device and the attached volume, ignoring ones that were never created.
 func DeleteDelayedDiskPool(pool DelayedDiskPool) error {
 	var lastErr error
