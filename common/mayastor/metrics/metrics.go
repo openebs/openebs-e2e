@@ -5,6 +5,7 @@ import (
 	"fmt"
 	"io"
 	"net/http"
+	"net/url"
 	"os"
 	"os/exec"
 	"reflect"
@@ -49,7 +50,71 @@ const (
 	ReplicaTotalBytesWriteQuery  = "replica_bytes_written"
 	ReplicaReadLatencyQuery      = "replica_read_latency_us"
 	ReplicaWriteLatencyQuery     = "replica_write_latency_us"
+
+	// diskpool_disk_smart_* series: gauges labelled node, name (pool) and
+	// disk (disk uri). A series is only exposed when the disk reports the
+	// value, so a missing value is an absent series, never a 0.
+	DiskSmartSupportedQuery    = "diskpool_disk_smart_supported"
+	DiskSmartStatusPassedQuery = "diskpool_disk_smart_status_passed"
+	DiskSmartTemperatureQuery  = "diskpool_disk_smart_temperature_celsius"
+	DiskSmartPowerOnHoursQuery = "diskpool_disk_smart_power_on_hours"
+	DiskSmartPowerCyclesQuery  = "diskpool_disk_smart_power_cycles"
+	DiskSmartSparePercentQuery = "diskpool_disk_smart_available_spare_percent"
+	DiskSmartSpareThreshQuery  = "diskpool_disk_smart_available_spare_threshold_percent"
+	DiskSmartPercentUsedQuery  = "diskpool_disk_smart_percentage_used"
+	DiskSmartInfoQuery         = "diskpool_disk_smart_info"
+
+	// diskpool_disk_smart_nvme_* mirrors six of the common metrics above plus
+	// NVMe-only counters, only present for NVMe (kernel or VFIO/pcie) disks.
+	DiskSmartNvmeCriticalWarningQuery  = "diskpool_disk_smart_nvme_critical_warning"
+	DiskSmartNvmeMediaErrorsQuery      = "diskpool_disk_smart_nvme_media_errors"
+	DiskSmartNvmeUnsafeShutdownsQuery  = "diskpool_disk_smart_nvme_unsafe_shutdowns"
+	DiskSmartNvmeErrorLogEntriesQuery  = "diskpool_disk_smart_nvme_error_log_entries"
+	DiskSmartNvmeDataUnitsReadQuery    = "diskpool_disk_smart_nvme_data_units_read"
+	DiskSmartNvmeDataUnitsWrittenQuery = "diskpool_disk_smart_nvme_data_units_written"
+	DiskSmartNvmeHostReadsQuery        = "diskpool_disk_smart_nvme_host_reads"
+	DiskSmartNvmeHostWritesQuery       = "diskpool_disk_smart_nvme_host_writes"
+	DiskSmartNvmeControllerBusyQuery   = "diskpool_disk_smart_nvme_controller_busy_minutes"
+
+	// diskpool_disk_smart_ata_attribute_* is one series per ATA attribute,
+	// additionally labelled attribute_id and attribute_name, only present
+	// for SATA disks.
+	DiskSmartAtaAttributeValueQuery     = "diskpool_disk_smart_ata_attribute_value"
+	DiskSmartAtaAttributeWorstQuery     = "diskpool_disk_smart_ata_attribute_worst"
+	DiskSmartAtaAttributeThresholdQuery = "diskpool_disk_smart_ata_attribute_threshold"
+	DiskSmartAtaAttributeRawValueQuery  = "diskpool_disk_smart_ata_attribute_raw_value"
 )
+
+var DiskSmartQueryList = []string{
+	DiskSmartSupportedQuery,
+	DiskSmartStatusPassedQuery,
+	DiskSmartTemperatureQuery,
+	DiskSmartPowerOnHoursQuery,
+	DiskSmartPowerCyclesQuery,
+	DiskSmartSparePercentQuery,
+	DiskSmartSpareThreshQuery,
+	DiskSmartPercentUsedQuery,
+	DiskSmartInfoQuery,
+}
+
+var DiskSmartNvmeQueryList = []string{
+	DiskSmartNvmeCriticalWarningQuery,
+	DiskSmartNvmeMediaErrorsQuery,
+	DiskSmartNvmeUnsafeShutdownsQuery,
+	DiskSmartNvmeErrorLogEntriesQuery,
+	DiskSmartNvmeDataUnitsReadQuery,
+	DiskSmartNvmeDataUnitsWrittenQuery,
+	DiskSmartNvmeHostReadsQuery,
+	DiskSmartNvmeHostWritesQuery,
+	DiskSmartNvmeControllerBusyQuery,
+}
+
+var DiskSmartAtaAttributeQueryList = []string{
+	DiskSmartAtaAttributeValueQuery,
+	DiskSmartAtaAttributeWorstQuery,
+	DiskSmartAtaAttributeThresholdQuery,
+	DiskSmartAtaAttributeRawValueQuery,
+}
 
 var PoolQueryList = []string{
 	PoolStatusQuery,
@@ -97,6 +162,15 @@ type Metric struct {
 	Node        string `json:"node"`
 	Pod         string `json:"pod"`
 	Service     string `json:"service"`
+
+	// labels used by diskpool_disk_smart_* series
+	Disk          string `json:"disk"`
+	AttributeId   string `json:"attribute_id"`
+	AttributeName string `json:"attribute_name"`
+	Model         string `json:"model"`
+	Firmware      string `json:"firmware"`
+	Transport     string `json:"transport"`
+	Type          string `json:"type"`
 }
 
 // Throughout this file Resource is a generic name
@@ -312,17 +386,17 @@ func GetResourceMetrics(query string, address []string) (ResourceStatus, error) 
 	var jsonResponse []byte
 	var err error
 	for _, addr := range address {
-		url := fmt.Sprintf("http://%s/api/v1/query?query=%s",
+		reqURL := fmt.Sprintf("http://%s/api/v1/query?query=%s",
 			k8s_portforward.TryPortForwardNode(addr, e2e_config.GetConfig().Product.PrometheusPort),
-			query)
-		req, err := http.NewRequest("GET", url, nil)
+			url.QueryEscape(query))
+		req, err := http.NewRequest("GET", reqURL, nil)
 		if err != nil {
-			logf.Log.Info("Error in GET request", "node IP", addr, "url", url, "error", err)
+			logf.Log.Info("Error in GET request", "node IP", addr, "url", reqURL, "error", err)
 		}
 		req.Header.Add("Accept", "application/json")
 		resp, err := http.DefaultClient.Do(req)
 		if err != nil {
-			logf.Log.Info("Error while making GET request", "url", url, "error", err)
+			logf.Log.Info("Error while making GET request", "url", reqURL, "error", err)
 		} else {
 			//nolint:errcheck
 			defer resp.Body.Close()
@@ -361,6 +435,47 @@ func GetDiskPoolMetricValue(poolName string, query string, address []string) (st
 
 	}
 	return fmt.Sprint(metricValue), err
+}
+
+// GetDiskSmartMetricValue looks up one diskpool_disk_smart_* series for a
+// given pool+disk, returning found=false to distinguish an absent series
+// from a reported value of 0.
+func GetDiskSmartMetricValue(poolName string, diskUri string, query string, address []string) (value string, found bool, err error) {
+	metrics, err := GetResourceMetrics(query, address)
+	if err != nil {
+		return "", false, err
+	}
+	for _, r := range metrics.Data.Result {
+		if r.Metric.Name == poolName && r.Metric.Disk == diskUri {
+			return fmt.Sprint(r.Value[1]), true, nil
+		}
+	}
+	return "", false, nil
+}
+
+// GetDiskSmartAtaAttributeMetricValue looks up one
+// diskpool_disk_smart_ata_attribute_* series for a given pool+disk+attribute.
+func GetDiskSmartAtaAttributeMetricValue(poolName string, diskUri string, attributeId string, query string, address []string) (value string, found bool, err error) {
+	metrics, err := GetResourceMetrics(query, address)
+	if err != nil {
+		return "", false, err
+	}
+	for _, r := range metrics.Data.Result {
+		if r.Metric.Name == poolName && r.Metric.Disk == diskUri && r.Metric.AttributeId == attributeId {
+			return fmt.Sprint(r.Value[1]), true, nil
+		}
+	}
+	return "", false, nil
+}
+
+// ListDiskSmartSeries returns every result of a diskpool_disk_smart_* query,
+// for assertions over the whole result set rather than a single value.
+func ListDiskSmartSeries(query string, address []string) ([]Resource, error) {
+	metrics, err := GetResourceMetrics(query, address)
+	if err != nil {
+		return nil, err
+	}
+	return metrics.Data.Result, nil
 }
 
 func GetVolumeMetricValue(volumeName string, query string, address []string) (string, error) {
