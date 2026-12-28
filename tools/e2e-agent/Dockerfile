@@ -10,7 +10,7 @@ COPY  ./ /
 # Udev provides a dynamic way of setting up device.
 # It ensures that devices are configured as soon as they are plugged in and discovered.
 # It propagates information about a processed device.
-RUN apt-get update; apt-get install net-tools iptables wget parted udev nvme-cli build-essential gettext gettext-base \
+RUN apt-get update; apt-get install net-tools iptables wget parted udev nvme-cli smartmontools build-essential gettext gettext-base \
         libinih-dev uuid-dev liburcu-dev  libblkid-dev btrfs-progs ibverbs-utils rdma-core kmod -y;
 RUN wget https://golang.org/dl/go${GO_VERSION}.linux-amd64.tar.gz; \
         tar -C /usr/local/ -xzf go${GO_VERSION}.linux-amd64.tar.gz; \

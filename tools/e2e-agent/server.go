@@ -199,6 +199,16 @@ func handleRequests() {
 	router.HandleFunc("/dmesg", Dmesg).Methods("POST")
 	router.HandleFunc("/syslog", Getsyslog).Methods("POST")
 	router.HandleFunc("/listreservation", ListReservation).Methods("POST")
+	router.HandleFunc("/smartctl", Smartctl).Methods("POST")
+	router.HandleFunc("/nvmesmartlog", NvmeSmartLog).Methods("POST")
+	router.HandleFunc("/nvmeerrorlog", NvmeErrorLog).Methods("POST")
+	router.HandleFunc("/scsidebugcreate", ScsiDebugCreate).Methods("POST")
+	router.HandleFunc("/scsidebugdelete", ScsiDebugDelete).Methods("POST")
+	router.HandleFunc("/nvmeloopcreate", NvmeLoopCreate).Methods("POST")
+	router.HandleFunc("/nvmeloopdelete", NvmeLoopDelete).Methods("POST")
+	router.HandleFunc("/resolvenvmepcidevice", ResolveNvmePciDevice).Methods("POST")
+	router.HandleFunc("/vfiobind", VfioBind).Methods("POST")
+	router.HandleFunc("/vfiounbind", VfioUnbind).Methods("POST")
 	router.HandleFunc("/nvmeconnectwithhostid", NvmeConnectWithHostId).Methods("POST")
 	router.HandleFunc("/blkdiscard", BlkDiscard).Methods("POST")
 	router.HandleFunc("/stats", GetStats).Methods("POST")
@@ -1582,12 +1592,30 @@ func bashit(command string, w http.ResponseWriter, r *http.Request) {
 	}
 }
 
+// bashitHost runs command via nsenter in the host's mount namespace, since
+// the container has no /lib/modules for the running host kernel.
+func bashitHost(command string, w http.ResponseWriter, r *http.Request) {
+	cmd := exec.Command("nsenter", "--mount=/proc/1/ns/mnt", "--", "bash", "-c", command)
+	klog.Info("executing command on host ", command)
+	output, err := cmd.CombinedOutput()
+	if err != nil {
+		w.WriteHeader(InternalServerErrorCode)
+		_, _ = fmt.Fprint(w, string(output)+err.Error())
+		klog.Error("failed to execute command on host ", command, "Error", err)
+	} else {
+		_, _ = fmt.Fprint(w, string(output))
+		klog.Info(string(output))
+	}
+}
+
 func Findmnt(w http.ResponseWriter, r *http.Request) {
 	bashit("findmnt --json", w, r)
 }
 
+// Lsblk runs lsblk with an explicit column list that includes TRAN, which
+// the default columns omit.
 func Lsblk(w http.ResponseWriter, r *http.Request) {
-	bashit("lsblk --json", w, r)
+	bashit("lsblk --json -o NAME,MAJ:MIN,RM,SIZE,RO,TYPE,MOUNTPOINT,TRAN", w, r)
 }
 
 func Dmesg(w http.ResponseWriter, r *http.Request) {
@@ -1613,6 +1641,367 @@ func ListReservation(w http.ResponseWriter, r *http.Request) {
 	}
 	cmd := fmt.Sprintf("nvme resv-report %s -c 1 --output-format=json", device.DevicePath)
 	bashit(cmd, w, r)
+}
+
+// Smartctl runs `smartctl -a -j <device>` for ground-truth SMART values.
+// Output is always written even on a non-zero exit, since smartctl uses
+// that to report the SMART self-test verdict, not just command failure.
+func Smartctl(w http.ResponseWriter, r *http.Request) {
+	var device Device
+	d := json.NewDecoder(r.Body)
+	if err := d.Decode(&device); err != nil {
+		_, _ = fmt.Fprint(w, err.Error())
+		klog.Error("failed to read JSON encoded data, Error: ", err)
+		return
+	}
+	if device.DevicePath == "" {
+		w.WriteHeader(UnprocessableEntityErrorCode)
+		_, _ = fmt.Fprint(w, "no device path passed")
+		klog.Error("no device path passed")
+		return
+	}
+	cmdStr := "bash"
+	params := []string{"-c", fmt.Sprintf("smartctl -a -j %s", device.DevicePath)}
+	klog.Info("executing command ", params[1])
+	cmd := exec.Command(cmdStr, params...)
+	output, _ := cmd.CombinedOutput()
+	_, _ = fmt.Fprint(w, string(output))
+	klog.Info(string(output))
+}
+
+// NvmeSmartLog runs `nvme smart-log <device> -o json` ground truth for NVMe
+// disks (kernel-attached or VFIO/pcie).
+func NvmeSmartLog(w http.ResponseWriter, r *http.Request) {
+	var device Device
+	d := json.NewDecoder(r.Body)
+	if err := d.Decode(&device); err != nil {
+		_, _ = fmt.Fprint(w, err.Error())
+		klog.Error("failed to read JSON encoded data, Error: ", err)
+		return
+	}
+	if device.DevicePath == "" {
+		w.WriteHeader(UnprocessableEntityErrorCode)
+		_, _ = fmt.Fprint(w, "no device path passed")
+		klog.Error("no device path passed")
+		return
+	}
+	cmd := fmt.Sprintf("nvme smart-log %s -o json", device.DevicePath)
+	bashit(cmd, w, r)
+}
+
+// NvmeErrorLog runs `nvme error-log <device> -o json` ground truth for NVMe
+// disks (kernel-attached or VFIO/pcie).
+func NvmeErrorLog(w http.ResponseWriter, r *http.Request) {
+	var device Device
+	d := json.NewDecoder(r.Body)
+	if err := d.Decode(&device); err != nil {
+		_, _ = fmt.Fprint(w, err.Error())
+		klog.Error("failed to read JSON encoded data, Error: ", err)
+		return
+	}
+	if device.DevicePath == "" {
+		w.WriteHeader(UnprocessableEntityErrorCode)
+		_, _ = fmt.Fprint(w, "no device path passed")
+		klog.Error("no device path passed")
+		return
+	}
+	cmd := fmt.Sprintf("nvme error-log %s -o json", device.DevicePath)
+	bashit(cmd, w, r)
+}
+
+// ScsiDebugDisk is the request body for /scsidebugcreate.
+type ScsiDebugDisk struct {
+	SizeMB int `json:"sizeMB"`
+}
+
+// ScsiDebugCreate loads the scsi_debug module to create a virtual SCSI/SAS
+// disk and writes back a persistent "/dev/disk/by-id/..." devlink for it,
+// since the DiskPool CRD controller rejects a raw device path. Only one
+// such disk is supported per node at a time.
+func ScsiDebugCreate(w http.ResponseWriter, r *http.Request) {
+	var req ScsiDebugDisk
+	d := json.NewDecoder(r.Body)
+	if err := d.Decode(&req); err != nil {
+		_, _ = fmt.Fprint(w, err.Error())
+		klog.Error("failed to read JSON encoded data, Error: ", err)
+		return
+	}
+	sizeMB := req.SizeMB
+	if sizeMB <= 0 {
+		sizeMB = 8
+	}
+	cmd := fmt.Sprintf(`
+set -e
+# force a clean slate: modprobe is a no-op on an already-loaded module, so
+# a stale module left behind by a prior delete would silently skip creating
+# a new device (add_host=1 never re-triggers)
+modprobe -r scsi_debug 2>/dev/null || true
+modprobe scsi_debug dev_size_mb=%d num_tgts=1 add_host=1
+sleep 1
+udevadm settle 2>/dev/null || true
+for d in /sys/block/sd*; do
+  vendor=$(cat "$d/device/vendor" 2>/dev/null | tr -d '[:space:]')
+  model=$(cat "$d/device/model" 2>/dev/null | tr -d '[:space:]')
+  if [ "$vendor" = "Linux" ] && [ "$model" = "scsi_debug" ]; then
+    dev="/dev/$(basename "$d")"
+    for link in /dev/disk/by-id/*; do
+      [ -e "$link" ] || continue
+      if [ "$(readlink -f "$link")" = "$(readlink -f "$dev")" ]; then
+        echo "$link"
+        exit 0
+      fi
+    done
+    echo "$dev"
+  fi
+done
+`, sizeMB)
+	bashitHost(cmd, w, r)
+}
+
+// ScsiDebugDelete removes the virtual disk created by ScsiDebugCreate,
+// force-deleting it via sysfs first since `modprobe -r` alone refuses
+// while the device is still held open (e.g. by an imported pool).
+func ScsiDebugDelete(w http.ResponseWriter, r *http.Request) {
+	cmd := `
+for d in /sys/block/sd*; do
+  vendor=$(cat "$d/device/vendor" 2>/dev/null | tr -d '[:space:]')
+  model=$(cat "$d/device/model" 2>/dev/null | tr -d '[:space:]')
+  if [ "$vendor" = "Linux" ] && [ "$model" = "scsi_debug" ]; then
+    echo 1 > "$d/device/delete"
+  fi
+done
+# the sysfs delete above is async, so retry the unload rather than race it
+udevadm settle 2>/dev/null || true
+for i in 1 2 3 4 5; do
+  if modprobe -r scsi_debug 2>/dev/null; then
+    break
+  fi
+  sleep 1
+done
+`
+	bashitHost(cmd, w, r)
+}
+
+// NvmeLoopDisk is the request body for /nvmeloopcreate and /nvmeloopdelete.
+// SubsysName doubles as the NVMe subsystem's NQN, so it must be unique per
+// concurrently-active virtual disk on the node.
+type NvmeLoopDisk struct {
+	SubsysName string `json:"subsysName"`
+	SizeMB     int    `json:"sizeMB"`
+	Model      string `json:"model,omitempty"`
+	Serial     string `json:"serial,omitempty"`
+}
+
+// nvmeLoopPortID is the single nvmet "loop" port shared by every virtual
+// NVMe disk on a node: configfs requires port directory names to parse as a
+// numeric port ID, unlike subsystem names, and a single port can expose any
+// number of subsystems via symlinks, so there is no need for one per disk.
+const nvmeLoopPortID = "1"
+
+// NvmeLoopCreate sets up an NVMe-oF loopback target (nvmet+nvme-loop)
+// backed by a sparse file, giving a real "/dev/nvmeXnY" without physical
+// NVMe hardware, and writes back a persistent "/dev/disk/by-id/..." devlink
+// for it, since the DiskPool CRD controller rejects a raw device path.
+func NvmeLoopCreate(w http.ResponseWriter, r *http.Request) {
+	var req NvmeLoopDisk
+	d := json.NewDecoder(r.Body)
+	if err := d.Decode(&req); err != nil {
+		_, _ = fmt.Fprint(w, err.Error())
+		klog.Error("failed to read JSON encoded data, Error: ", err)
+		return
+	}
+	if req.SubsysName == "" {
+		w.WriteHeader(UnprocessableEntityErrorCode)
+		_, _ = fmt.Fprint(w, "no subsysName passed")
+		klog.Error("no subsysName passed")
+		return
+	}
+	sizeMB := req.SizeMB
+	if sizeMB <= 0 {
+		sizeMB = 16
+	}
+	subsysDir := fmt.Sprintf("/sys/kernel/config/nvmet/subsystems/%s", req.SubsysName)
+	portDir := "/sys/kernel/config/nvmet/ports/" + nvmeLoopPortID
+	backing := fmt.Sprintf("/tmp/nvme-loop-%s.img", req.SubsysName)
+
+	attrScript := ""
+	if req.Model != "" {
+		attrScript += fmt.Sprintf("echo %q > %s/attr_model\n", req.Model, subsysDir)
+	}
+	if req.Serial != "" {
+		attrScript += fmt.Sprintf("echo %q > %s/attr_serial\n", req.Serial, subsysDir)
+	}
+
+	cmd := fmt.Sprintf(`
+set -e
+modprobe nvmet nvme-loop
+dd if=/dev/zero of=%s bs=1M count=%d
+mkdir -p %s
+echo 1 > %s/attr_allow_any_host
+%s
+mkdir -p %s/namespaces/1
+echo -n %s > %s/namespaces/1/device_path
+echo 1 > %s/namespaces/1/enable
+if [ ! -d %s ]; then
+  mkdir -p %s
+  echo loop > %s/addr_trtype
+fi
+ln -sf %s %s/subsystems/%s
+before=$(ls /dev/nvme*n1 2>/dev/null || true)
+nvme connect -t loop -n %s -q hostnqn
+sleep 1
+after=$(ls /dev/nvme*n1 2>/dev/null || true)
+newdev=$(comm -13 <(echo "$before" | sort) <(echo "$after" | sort))
+udevadm settle 2>/dev/null || true
+for link in /dev/disk/by-id/*; do
+  [ -e "$link" ] || continue
+  if [ "$(readlink -f "$link")" = "$(readlink -f "$newdev")" ]; then
+    echo "$link"
+    exit 0
+  fi
+done
+echo "$newdev"
+`, backing, sizeMB, subsysDir, subsysDir, attrScript, subsysDir, backing, subsysDir, subsysDir,
+		portDir, portDir, portDir, subsysDir, portDir, req.SubsysName, req.SubsysName)
+	bashitHost(cmd, w, r)
+}
+
+// NvmeLoopDelete tears down the target created by NvmeLoopCreate, then
+// best-effort unloads nvme_loop/nvmet (left loaded if another virtual
+// disk on the node still needs them).
+func NvmeLoopDelete(w http.ResponseWriter, r *http.Request) {
+	var req NvmeLoopDisk
+	d := json.NewDecoder(r.Body)
+	if err := d.Decode(&req); err != nil {
+		_, _ = fmt.Fprint(w, err.Error())
+		klog.Error("failed to read JSON encoded data, Error: ", err)
+		return
+	}
+	if req.SubsysName == "" {
+		w.WriteHeader(UnprocessableEntityErrorCode)
+		_, _ = fmt.Fprint(w, "no subsysName passed")
+		klog.Error("no subsysName passed")
+		return
+	}
+	subsysDir := fmt.Sprintf("/sys/kernel/config/nvmet/subsystems/%s", req.SubsysName)
+	portDir := "/sys/kernel/config/nvmet/ports/" + nvmeLoopPortID
+	backing := fmt.Sprintf("/tmp/nvme-loop-%s.img", req.SubsysName)
+
+	cmd := fmt.Sprintf(`
+nvme disconnect -n %s 2>&1 || true
+rm -f %s/subsystems/%s
+rmdir %s 2>&1 || true
+echo 0 > %s/namespaces/1/enable 2>&1 || true
+rmdir %s/namespaces/1 2>&1 || true
+rmdir %s 2>&1 || true
+rm -f %s
+modprobe -r nvme_loop nvmet 2>&1 || true
+`, req.SubsysName, portDir, req.SubsysName, portDir, subsysDir, subsysDir, subsysDir, backing)
+	bashitHost(cmd, w, r)
+}
+
+// VfioDiskRequest is the request body for /vfiobind, /vfiounbind and
+// /resolvenvmepcidevice.
+type VfioDiskRequest struct {
+	PciAddress string `json:"pciAddress"`
+}
+
+// ResolveNvmePciDevice returns the "/dev/nvmeXnY" kernel block device for
+// the NVMe controller at PciAddress, read-only (no binding/unbinding).
+// Ground truth (nvme-cli/smartctl) must be captured against this path
+// before VfioBind, since there is no kernel block device once the
+// controller is vfio-pci-bound.
+func ResolveNvmePciDevice(w http.ResponseWriter, r *http.Request) {
+	var req VfioDiskRequest
+	d := json.NewDecoder(r.Body)
+	if err := d.Decode(&req); err != nil {
+		_, _ = fmt.Fprint(w, err.Error())
+		klog.Error("failed to read JSON encoded data, Error: ", err)
+		return
+	}
+	if req.PciAddress == "" {
+		w.WriteHeader(UnprocessableEntityErrorCode)
+		_, _ = fmt.Fprint(w, "no pciAddress passed")
+		klog.Error("no pciAddress passed")
+		return
+	}
+	cmd := fmt.Sprintf(`
+set -e
+BDF="%s"
+ctrl=$(basename /sys/bus/pci/devices/$BDF/nvme/nvme* 2>/dev/null)
+ns=$(basename /sys/class/nvme/$ctrl/${ctrl}n* 2>/dev/null)
+echo "/dev/$ns"
+`, req.PciAddress)
+	bashitHost(cmd, w, r)
+}
+
+// VfioBind unbinds the device at PciAddress (e.g. "0000:32:00.0") from
+// whatever driver currently owns it and binds it to vfio-pci via
+// driver_override, so only this one device is affected -- not every device
+// sharing its vendor:device ID (e.g. an identical second NVMe drive), which
+// the simpler `new_id` mechanism would also grab. Returns the "pcie://..."
+// URI for DiskPool creation on success.
+func VfioBind(w http.ResponseWriter, r *http.Request) {
+	var req VfioDiskRequest
+	d := json.NewDecoder(r.Body)
+	if err := d.Decode(&req); err != nil {
+		_, _ = fmt.Fprint(w, err.Error())
+		klog.Error("failed to read JSON encoded data, Error: ", err)
+		return
+	}
+	if req.PciAddress == "" {
+		w.WriteHeader(UnprocessableEntityErrorCode)
+		_, _ = fmt.Fprint(w, "no pciAddress passed")
+		klog.Error("no pciAddress passed")
+		return
+	}
+	cmd := fmt.Sprintf(`
+set -e
+BDF="%s"
+modprobe vfio-pci
+echo "vfio-pci" > /sys/bus/pci/devices/$BDF/driver_override
+if [ -e /sys/bus/pci/devices/$BDF/driver ]; then
+  echo "$BDF" > /sys/bus/pci/devices/$BDF/driver/unbind
+fi
+echo "$BDF" > /sys/bus/pci/drivers_probe
+driver=$(basename "$(readlink -f /sys/bus/pci/devices/$BDF/driver)")
+if [ "$driver" != "vfio-pci" ]; then
+  echo "failed to bind $BDF to vfio-pci, bound to: $driver" >&2
+  exit 1
+fi
+echo "pcie:///$BDF"
+`, req.PciAddress)
+	bashitHost(cmd, w, r)
+}
+
+// VfioUnbind reverses VfioBind: clears the driver_override on PciAddress and
+// lets the kernel rebind it to its normal driver (e.g. nvme).
+func VfioUnbind(w http.ResponseWriter, r *http.Request) {
+	var req VfioDiskRequest
+	d := json.NewDecoder(r.Body)
+	if err := d.Decode(&req); err != nil {
+		_, _ = fmt.Fprint(w, err.Error())
+		klog.Error("failed to read JSON encoded data, Error: ", err)
+		return
+	}
+	if req.PciAddress == "" {
+		w.WriteHeader(UnprocessableEntityErrorCode)
+		_, _ = fmt.Fprint(w, "no pciAddress passed")
+		klog.Error("no pciAddress passed")
+		return
+	}
+	cmd := fmt.Sprintf(`
+set -e
+BDF="%s"
+echo "" > /sys/bus/pci/devices/$BDF/driver_override
+if [ -e /sys/bus/pci/devices/$BDF/driver ]; then
+  echo "$BDF" > /sys/bus/pci/devices/$BDF/driver/unbind
+fi
+echo "$BDF" > /sys/bus/pci/drivers_probe
+driver=$(basename "$(readlink -f /sys/bus/pci/devices/$BDF/driver)" 2>/dev/null || echo none)
+echo "$BDF unbound, now bound to: $driver"
+`, req.PciAddress)
+	bashitHost(cmd, w, r)
 }
 
 func NvmeConnectWithHostId(w http.ResponseWriter, r *http.Request) {
