@@ -14,6 +14,7 @@ import (
 	e2eagent "github.com/openebs/openebs-e2e/common/e2e_agent"
 	"github.com/openebs/openebs-e2e/common/e2e_config"
 	"github.com/openebs/openebs-e2e/common/k8stest"
+	"github.com/openebs/openebs-e2e/common/mayastor/disk_pool_operator"
 	"github.com/openebs/openebs-e2e/common/platform"
 	logf "sigs.k8s.io/controller-runtime/pkg/log"
 )
@@ -27,6 +28,8 @@ const (
 	PhaseDrained          = "Drained"
 	PhaseCancelled        = "Cancelled"
 )
+
+const poolDeleteTimeoutSecs = 180
 
 // Phase-reason constants: why a pool's drain sits in its current phase
 // (PoolDrainPhaseReason in the REST schema).
@@ -500,6 +503,12 @@ func DeleteAttachedDiskPools(pools []AttachedDiskPool) error {
 		if err := custom_resources.DeleteMsPool(pool.Name); err != nil && !strings.Contains(strings.ToLower(err.Error()), "not found") {
 			logf.Log.Info("failed to delete pool", "pool", pool.Name, "error", err.Error())
 			lastErr = err
+		}
+		// the disk is kept, a pool which has lost its disk may never get deleted
+		if !disk_pool_operator.VerifyDeletedPool(pool.Name, poolDeleteTimeoutSecs) {
+			logf.Log.Info("pool is not deleted, keeping its disk", "pool", pool.Name, "volume", pool.VolName)
+			lastErr = fmt.Errorf("pool %s is not deleted, disk %s is kept", pool.Name, pool.VolName)
+			continue
 		}
 		if err := platformIfc.DeleteVolume(pool.VolName); err != nil && !strings.Contains(strings.ToLower(err.Error()), "not found") {
 			lastErr = err

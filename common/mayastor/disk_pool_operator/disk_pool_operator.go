@@ -118,6 +118,7 @@ func VerifyDeletedPool(poolName string, timeoutSecs int) bool {
 		if dsp.GetName() == "" {
 			return true
 		}
+		time.Sleep(sleepTime * time.Second)
 	}
 	return false
 }
