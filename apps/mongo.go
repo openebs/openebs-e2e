@@ -284,6 +284,10 @@ func createMongoStatefulSet(mb *mongoBuilder) error {
 		WithLabelsNew(map[string]string{"app": MongoPod}).
 		WithContainerBuildersNew(containerBuilder)
 
+	if mb.nodeSelector != "" {
+		podTmplBuilder = podTmplBuilder.WithNodeSelectorNew(map[string]string{corev1.LabelHostname: mb.nodeSelector})
+	}
+
 	if mb.useExistingPVC {
 		volumeBuilder := k8stest.NewVolumeBuilder().
 			WithName(MongoPVCName).
